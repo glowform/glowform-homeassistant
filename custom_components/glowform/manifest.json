@@ -1,0 +1,14 @@
+{
+  "domain": "glowform",
+  "name": "Glowform",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["http", "frontend", "panel_custom"],
+  "documentation": "https://glowform.app/docs/keep-it-playing.html",
+  "integration_type": "hub",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/glowform/glowform-homeassistant/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "0.4.4"
+}

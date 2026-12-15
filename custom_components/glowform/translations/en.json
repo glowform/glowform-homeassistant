@@ -1,0 +1,21 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Glowform",
+        "description": "Keeps your Glowform room effects playing on your Twinkly, WLED and Home Assistant lights when your phone is closed. Everything stays on your home network.\n\nAfter adding it, open the Glowform app, pick a room on the Effects tab and tap Save. The app finds Glowform here by itself."
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Glowform is already set up."
+    }
+  },
+  "entity": {
+    "switch": {
+      "show": { "name": "Show" }
+    },
+    "select": {
+      "show_select": { "name": "Saved show" }
+    }
+  }
+}
