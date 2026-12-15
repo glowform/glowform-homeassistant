@@ -13,7 +13,8 @@ jobs:
       - uses: hacs/action@main
         with:
           category: integration
-          ignore: brands
+          # brands: the icons ship in custom_components/glowform/brand. license: no licence chosen yet.
+          ignore: brands license
 
   hassfest:
     runs-on: ubuntu-latest
