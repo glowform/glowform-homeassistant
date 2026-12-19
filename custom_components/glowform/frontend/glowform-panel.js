@@ -86,7 +86,7 @@ class GlowformPanel extends HTMLElement {
           const isCurrent = sh.id === s.current;
           const live = isCurrent && playing;
           return `<li class="${isCurrent ? "current" : ""}">
-            <div class="grow"><div class="title">${esc(sh.effect || sh.name || "Show")}</div><div class="muted">${esc(sh.room || "")}${sh.lights?.length ? ` · ${sh.lights.length} light${sh.lights.length === 1 ? "" : "s"}` : ""}</div></div>
+            <div class="grow"><div class="title">${esc(sh.effect || sh.name || "Show")}${sh.music ? ` <span class="muted">· with Music Assistant</span>` : ""}</div><div class="muted">${esc(sh.room || "")}${sh.lights?.length ? ` · ${sh.lights.length} light${sh.lights.length === 1 ? "" : "s"}` : ""}</div></div>
             ${live ? `<span class="pill on">Playing</span>` : `<button class="small" data-play="${esc(sh.id)}" ${this._busy ? "disabled" : ""}>Play</button>`}
             <button class="small ghost" data-delete="${esc(sh.id)}" title="Remove" ${this._busy ? "disabled" : ""}>✕</button>
           </li>`;
@@ -136,6 +136,7 @@ class GlowformPanel extends HTMLElement {
               <div class="big">${esc(s?.effect || s?.show || "No show yet")}</div>
               <div class="muted">${esc(s?.room || "")}${problems.length ? ` · ${problems.length} light${problems.length === 1 ? "" : "s"} not reached` : ""}</div>
               ${stopLine ? `<div class="muted">${stopLine}</div>` : ""}
+              ${playing && s?.music?.summary ? `<div class="muted">${esc(s.music.summary)}</div>` : ""}
             </div>
             ${s?.current ? (playing
               ? `<button class="stop" data-stop ${this._busy ? "disabled" : ""}>Stop</button>`

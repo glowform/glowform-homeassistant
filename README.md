@@ -53,6 +53,24 @@ automation:
         target: { entity_id: switch.glowform_show }
 ```
 
+## Music with Music Assistant
+
+A music show lights the room to whatever [Music Assistant](https://music-assistant.io) plays, with the
+phone closed. Music Assistant tells Glowform what each moment of the song does (loudness, low to high
+sound, beats) a little before it plays, so every light gets its frame early by its own delay and lands
+on the beat with the speaker.
+
+1. You need Music Assistant 2.11 or later, with its Sendspin player support on (it is by default).
+2. In the Glowform app, open Music, choose **Music Assistant** under Listen with, pick a look and tap
+   **Keep It Playing**.
+3. In Music Assistant, **Glowform lights** shows up as a player. Group it with the speaker the lights
+   should follow and play something. If Music Assistant asks, approve or set up Glowform lights first.
+
+The lights wait for music, follow it while it plays, and go back to what they were doing about ten
+seconds after it stops. If they land a touch early or late, set a delay for **Glowform lights** in
+Music Assistant's player settings. Glowform installs the Sendspin library (`aiosendspin`) the first time
+a music show plays.
+
 ## Lights
 
 - **Twinkly**: real-time over UDP. Home Assistant needs to reach the light's address.

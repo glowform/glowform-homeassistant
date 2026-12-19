@@ -99,6 +99,8 @@ class ShowLibrary:
                 "room": show.get("room"),
                 "saved_at": show.get("saved_at", 0),
                 "lights": [l.get("name") or "Light" for l in show.get("lights") or []],
+                # A music show follows Music Assistant (#354) rather than playing a loop.
+                "music": show.get("kind") == "music",
             }
             meta["title"] = display_name(meta)
             out.append(meta)

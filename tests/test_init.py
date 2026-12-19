@@ -160,3 +160,44 @@ async def test_a_stop_says_who_and_why(hass: HomeAssistant, hass_client):
     await hass.async_block_till_done()
     body = await (await client.get("/api/glowform/status")).json()
     assert body["last_stop"]["reason"] == "Scanning a light"
+
+
+async def test_a_music_show_follows_music_assistant(hass: HomeAssistant, hass_client, monkeypatch):
+    """Saved like any show; it listens to Music Assistant and says so in the status (#354)."""
+    from custom_components.glowform import hub as hub_module
+
+    from .test_music import FakeFeed, music_show
+
+    feed = FakeFeed()
+
+    async def no_install(self):
+        return None
+
+    monkeypatch.setattr(hub_module.HassBackend, "ensure_sendspin", no_install)
+    monkeypatch.setattr(hub_module.HassBackend, "music_feed", lambda self: feed)
+    await setup(hass)
+    client = await hass_client()
+    show = music_show(name="Party", effect="music_party", room="Lounge", sendspin_url="ws://192.168.0.7:8927/sendspin")
+    resp = await client.post("/api/glowform/show", json=show)
+    assert resp.status == 200, await resp.text()
+    body = await resp.json()
+    assert body["playing"] is True and feed.started == 1
+    assert body["music"]["following"] is False
+    assert body["shows"][0]["music"] is True
+    assert hass.data[DOMAIN].backend.sendspin_url == "ws://192.168.0.7:8927/sendspin"
+    resp = await client.post("/api/glowform/stop", json={"from": "test"})
+    assert (await resp.json())["music"] is None and feed.stopped == 1
+
+
+async def test_sendspin_servers_to_try(hass: HomeAssistant, monkeypatch):
+    from custom_components.glowform import hub as hub_module
+
+    async def found(hass, wait=2.0):
+        return ["ws://192.168.0.107:8927/sendspin"]
+
+    monkeypatch.setattr(hub_module, "_discover_sendspin", found)
+    await setup(hass)
+    backend = hass.data[DOMAIN].backend
+    assert await backend.find_sendspin_servers() == ["ws://192.168.0.107:8927/sendspin", "ws://127.0.0.1:8927/sendspin"]
+    backend.sendspin_url = "ws://10.0.0.2:8927/sendspin"
+    assert (await backend.find_sendspin_servers())[0] == "ws://10.0.0.2:8927/sendspin"

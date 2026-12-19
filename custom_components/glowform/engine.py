@@ -15,6 +15,8 @@ import struct
 import time
 from typing import Any, Protocol
 
+from . import music
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -31,6 +33,18 @@ class Backend(Protocol):
     async def resolve(self, host: str) -> str: ...
     def send_udp(self, ip: str, port: int, packets: list[bytes]) -> None: ...
     async def call_light(self, service: str, body: dict[str, Any]) -> None: ...
+    def music_feed(self) -> "MusicFeed": ...
+
+
+class MusicFeed(Protocol):
+    """What the music does by the time it plays (Music Assistant through Sendspin), for music shows."""
+
+    async def start(self) -> None: ...
+    async def stop(self) -> None: ...
+    def levels_at(self, at: float) -> music.Levels: ...
+    def has_music(self, now: float) -> bool: ...
+    def trim(self, now: float) -> None: ...
+    def status(self) -> dict[str, Any]: ...
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +170,8 @@ class Light:
         self.error: str | None = None
         # A frame that failed to go out on the last tick; cleared by the next one that does (#317).
         self.frame_error: str | None = None
+        # Music shows: when this light shows a frame after it is sent, and its place in the room.
+        self.delay = max(0.0, min(2.0, float(spec.get("delay_ms") or 0) / 1000.0))
 
     async def start(self, backend: Backend) -> None:
         """Begin any upkeep the light needs while a show plays."""
@@ -173,7 +189,7 @@ class StrandLight(Light):
 
     port = 0
 
-    def __init__(self, spec: dict[str, Any], frames: int, bytes_per_led: int):
+    def __init__(self, spec: dict[str, Any], frames: int, bytes_per_led: int, live: bool = False):
         super().__init__(spec, frames)
         # "host" or "host:http_port"; real-time frames always go to the light's own UDP port.
         self.http_host = str(spec["host"]).strip()
@@ -184,10 +200,30 @@ class StrandLight(Light):
         self.led_count = int(spec["led_count"])
         self.bpl = bytes_per_led
         self.frame_size = self.led_count * self.bpl
+        self.task: asyncio.Task | None = None
+        self.points = None
+        if live:
+            # A music show: frames are drawn as the music plays, from each LED's place in the room.
+            if self.led_count <= 0 or self.led_count > 20000:
+                raise ValueError(f"{self.name}: bad led_count")
+            self.data = b""
+            self.points = music_points(spec, self.led_count, self.name)
+            self.profile = str(spec.get("profile") or "rgb").lower()
+            if self.profile not in ("rgb", "rgbw", "aww"):
+                raise ValueError(f"{self.name}: unknown profile {self.profile!r}")
+            if (4 if self.profile == "rgbw" else 3) != self.bpl:
+                raise ValueError(f"{self.name}: profile {self.profile} doesn't fit {self.bpl} bytes per LED")
+            self.level = max(0.0, min(1.0, float(spec.get("level", 1.0))))
+            order = spec.get("order")
+            self.order = str(order).upper() if order else None
+            if self.order is not None and (len(self.order) != self.bpl or set(self.order) - set("RGBW")
+                                           or len(set(self.order)) != len(self.order)):
+                raise ValueError(f"{self.name}: bad channel order {order!r}")
+            self.index_offset = int(spec.get("index_offset") or 0)
+            return
         self.data = base64.b64decode(spec["data"])
         if self.led_count <= 0 or len(self.data) != self.frame_size * frames:
             raise ValueError(f"{self.name}: expected {self.frame_size * frames} bytes, got {len(self.data)}")
-        self.task: asyncio.Task | None = None
 
     async def resolve(self, backend: Backend) -> None:
         if self.ip is None:
@@ -198,7 +234,14 @@ class StrandLight(Light):
         return self.data[o:o + self.frame_size]
 
     def packets(self, index: int) -> list[bytes] | None:
+        return self.packets_for(self.frame(index))
+
+    def packets_for(self, frame: bytes) -> list[bytes] | None:
         raise NotImplementedError
+
+    def music_frame(self, mode: str, levels: music.Levels) -> bytes:
+        return music.encode(music.colours(mode, self.points, self.index_offset, levels), self.profile, self.level,
+                            self.order)
 
     async def _cancel_task(self) -> None:
         if self.task is not None:
@@ -218,11 +261,11 @@ class TwinklyLight(StrandLight):
     takeover_window = 120.0
     takeovers_to_report = 2
 
-    def __init__(self, spec: dict[str, Any], frames: int):
+    def __init__(self, spec: dict[str, Any], frames: int, live: bool = False):
         bpl = int(spec.get("bytes_per_led", 3))
         if bpl not in (3, 4):
             raise ValueError(f"{spec.get('name')}: bytes_per_led must be 3 or 4")
-        super().__init__(spec, frames, bpl)
+        super().__init__(spec, frames, bpl, live)
         self.udp_version = int(spec.get("udp_version") or 3)
         if self.udp_version not in (1, 2, 3):
             raise ValueError(f"{self.name}: unknown Twinkly udp_version {self.udp_version}")
@@ -297,11 +340,11 @@ class TwinklyLight(StrandLight):
                 self.token = None
             await asyncio.sleep(self.keepalive_seconds)
 
-    def packets(self, index: int) -> list[bytes] | None:
+    def packets_for(self, frame: bytes) -> list[bytes] | None:
         token = self.token
         if token is None or len(token) != 8 or self.ip is None:
             return None
-        return twinkly_packets(self.udp_version, token, self.frame(index), self.led_count)
+        return twinkly_packets(self.udp_version, token, frame, self.led_count)
 
     async def stop(self, backend: Backend) -> None:
         # Stop the upkeep first, so it can't switch real-time back on after the restore.
@@ -319,8 +362,8 @@ class WLEDLight(StrandLight):
     port = 4048
     check_seconds = 20.0
 
-    def __init__(self, spec: dict[str, Any], frames: int):
-        super().__init__(spec, frames, 3)
+    def __init__(self, spec: dict[str, Any], frames: int, live: bool = False):
+        super().__init__(spec, frames, 3, live)
         self.base = f"http://{self.http_host}/json"
 
     async def start(self, backend: Backend) -> None:
@@ -343,10 +386,10 @@ class WLEDLight(StrandLight):
                 self.error = f"Not reaching {self.name} ({exc.__class__.__name__})"
             await asyncio.sleep(self.check_seconds)
 
-    def packets(self, index: int) -> list[bytes] | None:
+    def packets_for(self, frame: bytes) -> list[bytes] | None:
         if self.ip is None:
             return None
-        return ddp_packets(self.frame(index))
+        return ddp_packets(frame)
 
     async def stop(self, backend: Backend) -> None:
         await self._cancel_task()
@@ -363,11 +406,11 @@ class PixelLight(StrandLight):
     kind = "pixel"
     check_seconds = 20.0
 
-    def __init__(self, spec: dict[str, Any], frames: int):
+    def __init__(self, spec: dict[str, Any], frames: int, live: bool = False):
         cpp = int(spec.get("bytes_per_led") or 3)
         if cpp not in (3, 4):
             raise ValueError(f"{spec.get('name')}: bytes_per_led must be 3 or 4")
-        super().__init__(spec, frames, cpp)
+        super().__init__(spec, frames, cpp, live)
         self.protocol = str(spec.get("protocol") or "")
         if self.protocol not in PIXEL_PORTS:
             raise ValueError(f"{self.name}: unknown pixel protocol {self.protocol!r}")
@@ -410,10 +453,10 @@ class PixelLight(StrandLight):
         self.sequence[universe] = n
         return n
 
-    def packets(self, index: int) -> list[bytes] | None:
+    def packets_for(self, frame: bytes) -> list[bytes] | None:
         if self.ip is None:
             return None
-        return self._packets_for(self.frame(index))
+        return self._packets_for(frame)
 
     def _packets_for(self, channels: bytes) -> list[bytes]:
         if self.protocol == "ddp":
@@ -429,16 +472,24 @@ class LampLight(Light):
 
     kind = "ha_light"
 
-    def __init__(self, spec: dict[str, Any], frames: int):
+    def __init__(self, spec: dict[str, Any], frames: int, live: bool = False):
         super().__init__(spec, frames)
         self.entity_id = str(spec["entity_id"])
         if not self.entity_id.startswith("light."):
             raise ValueError(f"{self.name}: not a light entity")
         self.supports_color = bool(spec.get("supports_color", True))
+        self.last_sent: tuple[int, int, int, int] | None = None
+        self.point: tuple[float, float, float] | None = None
+        if live:
+            point = spec.get("point")
+            if not (isinstance(point, list) and len(point) == 3 and all(isinstance(v, (int, float)) for v in point)):
+                raise ValueError(f"{self.name}: a music show needs the lamp's point")
+            self.point = (float(point[0]), float(point[1]), float(point[2]))
+            self.data = b""
+            return
         self.data = base64.b64decode(spec["data"])
         if len(self.data) != 4 * frames:
             raise ValueError(f"{self.name}: expected {4 * frames} colour bytes, got {len(self.data)}")
-        self.last_sent: tuple[int, int, int, int] | None = None
 
     def colour(self, index: int) -> tuple[int, int, int, int]:
         o = (index % self.frames) * 4
@@ -447,7 +498,9 @@ class LampLight(Light):
 
     def service_call(self, index: int, transition: float) -> tuple[str, dict[str, Any]] | None:
         """The light.turn_on / turn_off call for this tick, or None when it hasn't visibly changed."""
-        now = self.colour(index)
+        return self.service_call_for(self.colour(index), transition)
+
+    def service_call_for(self, now: tuple[int, int, int, int], transition: float) -> tuple[str, dict[str, Any]] | None:
         last = self.last_sent
         if last is not None and max(abs(a - b) for a, b in zip(now, last)) < 13:
             return None
@@ -463,11 +516,33 @@ class LampLight(Light):
         return "turn_on", body
 
 
+def music_points(spec: dict[str, Any], led_count: int, name: str):
+    """Each LED's place in the room's effect space: little-endian float32 x, y, z per LED, base64."""
+    import numpy as np
+
+    raw = base64.b64decode(spec.get("points") or "")
+    if len(raw) != led_count * 12:
+        raise ValueError(f"{name}: expected {led_count * 12} bytes of points, got {len(raw)}")
+    points = np.frombuffer(raw, dtype="<f4").reshape(led_count, 3).astype(np.float64)
+    if not np.isfinite(points).all():
+        raise ValueError(f"{name}: points must be numbers")
+    return points
+
+
+def is_music_show(show: dict[str, Any]) -> bool:
+    return isinstance(show, dict) and show.get("kind") == "music"
+
+
 def build_lights(show: dict[str, Any]) -> list[Light]:
     """Checks a show and makes its lights. Raises ValueError on anything malformed."""
     if not isinstance(show, dict):
         raise ValueError("expected a show object")
-    frames = int(show["frames"])
+    live = is_music_show(show)
+    if live:
+        music.check_music_show(show)
+        frames = 1
+    else:
+        frames = int(show["frames"])
     if not 1 <= frames <= 20000:
         raise ValueError("frames out of range")
     fps = float(show.get("fps", 20))
@@ -477,13 +552,13 @@ def build_lights(show: dict[str, Any]) -> list[Light]:
     for spec in show.get("lights") or []:
         kind = spec.get("kind")
         if kind == "twinkly":
-            lights.append(TwinklyLight(spec, frames))
+            lights.append(TwinklyLight(spec, frames, live))
         elif kind == "wled":
-            lights.append(WLEDLight(spec, frames))
+            lights.append(WLEDLight(spec, frames, live))
         elif kind == "pixel":
-            lights.append(PixelLight(spec, frames))
+            lights.append(PixelLight(spec, frames, live))
         elif kind == "ha_light":
-            lights.append(LampLight(spec, frames))
+            lights.append(LampLight(spec, frames, live))
         else:
             raise ValueError(f"unknown light kind {kind!r}")
     if not lights:
@@ -498,6 +573,9 @@ def build_lights(show: dict[str, Any]) -> list[Light]:
 class Player:
     """Plays one show at a time. Strand frames and lamp colours come from the same clock."""
 
+    # A music show hands the lights back after this long without music, and takes them again when it starts.
+    music_hand_back_after = 10.0
+
     def __init__(self, backend: Backend, lamp_hz: float = 1.0):
         self.backend = backend
         self.lamp_hz = max(0.2, min(4.0, lamp_hz))
@@ -505,6 +583,9 @@ class Player:
         self.lights: list[Light] = []
         self.tasks: list[asyncio.Task] = []
         self.lock = asyncio.Lock()
+        self.feed: MusicFeed | None = None
+        # Music shows: whether the lights are following the music now (False while handed back).
+        self.music_on = False
 
     @property
     def playing(self) -> bool:
@@ -517,6 +598,9 @@ class Player:
             self.show = show
             self.lights = lights
             fps = float(show.get("fps", 20))
+            if is_music_show(show):
+                await self._play_music_locked(show, lights, fps)
+                return
             for light in lights:
                 await light.start(self.backend)
             loop = asyncio.get_running_loop()
@@ -562,12 +646,129 @@ class Player:
             except (asyncio.CancelledError, Exception):
                 pass
         self.tasks = []
-        for light in self.lights:
+        if self.feed is not None:
+            feed, self.feed = self.feed, None
             try:
-                await light.stop(self.backend)
-            except Exception:
+                await feed.stop()
+            except Exception:  # noqa: BLE001
                 pass
+        music_was_off = self.show is not None and is_music_show(self.show) and not self.music_on
+        self.music_on = False
+        if not music_was_off:  # lights a quiet music show handed back are theirs already
+            for light in self.lights:
+                try:
+                    await light.stop(self.backend)
+                except Exception:
+                    pass
         self.lights = []
+
+    # ------------------------------------------------------------------ music shows (#354)
+
+    async def _play_music_locked(self, show: dict[str, Any], lights: list[Light], fps: float) -> None:
+        """Lights follow Music Assistant. They stay as they are until music plays, and go back to what they
+        were doing once it has been quiet for `music_hand_back_after` seconds."""
+        self.feed = self.backend.music_feed()
+        await self.feed.start()
+        self.music_on = False
+        strands = [l for l in lights if isinstance(l, StrandLight)]
+        lamps = [l for l in lights if isinstance(l, LampLight)]
+        mode = str(show.get("mode") or "party")
+        nudge = float(show.get("nudge_ms") or 0) / 1000.0
+        self.tasks.append(asyncio.create_task(
+            self._keep_running("music", lambda: self._music_watch(lights)), name="glowform-music"))
+        if strands:
+            self.tasks.append(asyncio.create_task(
+                self._keep_running("strands", lambda: self._music_strand_loop(strands, mode, nudge, fps)),
+                name="glowform-strands"))
+        if lamps:
+            self.tasks.append(asyncio.create_task(
+                self._keep_running("lamps", lambda: self._music_lamp_loop(lamps, mode, nudge)), name="glowform-lamps"))
+
+    async def _music_watch(self, lights: list[Light]) -> None:
+        loop = asyncio.get_running_loop()
+        quiet_since: float | None = None
+        while True:
+            feed = self.feed
+            now = loop.time()
+            if feed is not None and feed.has_music(now):
+                quiet_since = None
+                if not self.music_on:
+                    for light in lights:
+                        await light.start(self.backend)
+                    self.music_on = True
+            else:
+                quiet_since = now if quiet_since is None else quiet_since
+                if self.music_on and now - quiet_since >= self.music_hand_back_after:
+                    self.music_on = False
+                    for light in lights:
+                        try:
+                            await light.stop(self.backend)
+                        except Exception:  # noqa: BLE001
+                            pass
+            if feed is not None:
+                feed.trim(now)
+            await asyncio.sleep(0.25)
+
+    async def _music_strand_loop(self, strands: list[StrandLight], mode: str, nudge: float, fps: float) -> None:
+        loop = asyncio.get_running_loop()
+        dt = 1.0 / fps
+        t0 = loop.time()
+        index = 0
+        while True:
+            feed = self.feed
+            if self.music_on and feed is not None:
+                now = loop.time()
+                for strand in strands:
+                    try:
+                        # Drawn for when the light will show it: its delay, half a frame, and any nudge.
+                        levels = feed.levels_at(now + strand.delay + dt / 2 + nudge)
+                        packets = strand.packets_for(strand.music_frame(mode, levels))
+                        if packets and strand.ip:
+                            self.backend.send_udp(strand.ip, strand.port, packets)
+                        strand.frame_error = None
+                    except OSError as exc:
+                        strand.frame_error = f"Not reaching {strand.name} ({exc.__class__.__name__})"
+                    except Exception as exc:  # noqa: BLE001
+                        strand.frame_error = f"Couldn't play {strand.name} ({exc.__class__.__name__})"
+            index = int((loop.time() - t0) / dt) + 1
+            await asyncio.sleep(max(0.0, t0 + index * dt - loop.time()))
+
+    async def _music_lamp_loop(self, lamps: list[LampLight], mode: str, nudge: float) -> None:
+        loop = asyncio.get_running_loop()
+        transition = round(1.0 / self.lamp_hz, 2)
+        while True:
+            feed = self.feed
+            if self.music_on and feed is not None:
+                now = loop.time()
+                for lamp in lamps:
+                    try:
+                        # Each fade is centred on the moment it belongs to.
+                        levels = feed.levels_at(now + lamp.delay + transition / 2 + nudge)
+                        call = lamp.service_call_for(music.lamp_colour(mode, lamp.point, levels), transition)
+                        lamp.frame_error = None
+                    except Exception as exc:  # noqa: BLE001
+                        lamp.frame_error = f"Couldn't play {lamp.name} ({exc.__class__.__name__})"
+                        continue
+                    if call is None:
+                        continue
+                    try:
+                        await self.backend.call_light(*call)
+                        lamp.error = None
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        lamp.error = f"Home Assistant refused {lamp.entity_id} ({exc.__class__.__name__})"
+                        lamp.last_sent = None
+            await asyncio.sleep(1.0 / self.lamp_hz)
+
+    def music_status(self) -> dict[str, Any] | None:
+        """How the music link is doing, while a music show plays."""
+        if self.feed is None:
+            return None
+        status = self.feed.status() | {"following": self.music_on}
+        status["summary"] = music_summary(status)
+        return status
+
 
     async def _strand_loop(self, strands: list[StrandLight], fps: float, t0: float) -> None:
         loop = asyncio.get_running_loop()
@@ -621,3 +822,16 @@ class Player:
         show = self.show or {}
         return [{"name": s.get("name"), "kind": s.get("kind"), "ok": None, "problem": None}
                 for s in show.get("lights") or []]
+
+
+def music_summary(status: dict[str, Any]) -> str:
+    """One line on what a music show is doing, for the panel and the app."""
+    if status.get("following"):
+        return "Following the music from Music Assistant."
+    state = status.get("state")
+    if state in ("connected", "streaming"):
+        return (f"Waiting for music. In Music Assistant, group {status.get('player') or 'Glowform lights'} "
+                "with the speaker the lights should follow, then play something.")
+    if state == "error" and status.get("problem"):
+        return str(status["problem"])
+    return "Finding Music Assistant…"
