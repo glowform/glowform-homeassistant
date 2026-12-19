@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import socket
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -15,9 +16,10 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
 
-from .const import LAMP_UPDATES_PER_SECOND, SIGNAL_UPDATE, VERSION
-from .engine import HttpStatusError, Player, build_lights
+from .const import LAMP_UPDATES_PER_SECOND, SENDSPIN_REQUIREMENT, SIGNAL_UPDATE, VERSION
+from .engine import HttpStatusError, Player, build_lights, is_music_show
 from .library import ShowLibrary, display_name
+from .sendspin_feed import SendspinFeed
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -29,10 +31,14 @@ class _UDP(asyncio.DatagramProtocol):
 class HassBackend:
     """What the engine needs from the outside world, done through Home Assistant."""
 
-    def __init__(self, hass: HomeAssistant):
+    def __init__(self, hass: HomeAssistant, storage_dir: Path):
         self.hass = hass
         self.session = async_get_clientsession(hass)
         self.transport: asyncio.DatagramTransport | None = None
+        self.storage_dir = storage_dir
+        self.feed: SendspinFeed | None = None
+        # The Music Assistant address the last music show asked for, if it gave one.
+        self.sendspin_url: str | None = None
 
     async def ensure_open(self) -> None:
         """Opens the UDP socket the first time a show with strands plays."""
@@ -69,12 +75,82 @@ class HassBackend:
     async def call_light(self, service: str, body: dict[str, Any]) -> None:
         await self.hass.services.async_call("light", service, body, blocking=False)
 
+    # ------------------------------------------------------------------ Music Assistant (#354)
+
+    async def ensure_sendspin(self) -> None:
+        """Installs the Sendspin library the first time a music show plays (not when Glowform loads, so a
+        Home Assistant that can't run it still plays every other show)."""
+        try:
+            import aiosendspin  # noqa: F401
+            return
+        except ImportError:
+            pass
+        from homeassistant.requirements import RequirementsNotFound, async_process_requirements
+
+        try:
+            await async_process_requirements(self.hass, "glowform", [SENDSPIN_REQUIREMENT])
+        except RequirementsNotFound as exc:
+            raise ValueError(
+                "Glowform couldn't install what it needs to listen to Music Assistant "
+                f"({SENDSPIN_REQUIREMENT}). Updating Home Assistant usually fixes this."
+            ) from exc
+
+    def music_feed(self) -> SendspinFeed:
+        if self.feed is None:
+            self.feed = SendspinFeed(self.storage_dir, self.find_sendspin_servers, VERSION, self.session)
+        return self.feed
+
+    async def find_sendspin_servers(self) -> list[str]:
+        """Music Assistant's Sendspin servers to try, best first: the address the show gave, the ones found
+        on the network, then Music Assistant running on this machine (the Music Assistant app)."""
+        urls: list[str] = []
+        if self.sendspin_url:
+            urls.append(self.sendspin_url)
+        try:
+            urls += await _discover_sendspin(self.hass)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("Sendspin discovery failed: %s", exc)
+        urls.append("ws://127.0.0.1:8927/sendspin")
+        return list(dict.fromkeys(urls))
+
+
+async def _discover_sendspin(hass: HomeAssistant, wait: float = 2.0) -> list[str]:
+    """Sendspin servers announcing themselves over mDNS (`_sendspin-server._tcp`)."""
+    from homeassistant.components import zeroconf as ha_zeroconf
+    from zeroconf import ServiceStateChange
+    from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo
+
+    service = "_sendspin-server._tcp.local."
+    aiozc = await ha_zeroconf.async_get_async_instance(hass)
+    names: list[str] = []
+
+    def on_change(zeroconf, service_type, name, state_change):  # noqa: ANN001
+        if state_change is ServiceStateChange.Added and name not in names:
+            names.append(name)
+
+    browser = AsyncServiceBrowser(aiozc.zeroconf, service, handlers=[on_change])
+    try:
+        await asyncio.sleep(wait)
+    finally:
+        await browser.async_cancel()
+    urls = []
+    for name in names:
+        info = AsyncServiceInfo(service, name)
+        if not await info.async_request(aiozc.zeroconf, 2000):
+            continue
+        path = (info.properties or {}).get(b"path", b"/sendspin").decode(errors="ignore") or "/sendspin"
+        for address in info.parsed_addresses():
+            if ":" in address:
+                continue
+            urls.append(f"ws://{address}:{info.port}{path if path.startswith('/') else '/' + path}")
+    return urls
+
 
 class GlowformHub:
     def __init__(self, hass: HomeAssistant, library: ShowLibrary):
         self.hass = hass
         self.library = library
-        self.backend = HassBackend(hass)
+        self.backend = HassBackend(hass, library.dir)
         self.player = Player(self.backend, LAMP_UPDATES_PER_SECOND)
         self.shows: list[dict[str, Any]] = []
         self.current: str | None = None
@@ -130,6 +206,10 @@ class GlowformHub:
             raise ValueError("That show isn't saved here any more.")
         if any(l.get("kind") in ("twinkly", "wled", "pixel") for l in show.get("lights") or []):
             await self.backend.ensure_open()
+        if is_music_show(show):
+            await self.backend.ensure_sendspin()
+            url = show.get("sendspin_url")
+            self.backend.sendspin_url = url if isinstance(url, str) and url.startswith(("ws://", "wss://")) else None
         await self.player.play(show)
         self.current = sid
         await self._save_state()
@@ -201,4 +281,5 @@ class GlowformHub:
             "lights": lights,
             "shows": self.shows,
             "last_stop": self.last_stop,
+            "music": self.player.music_status(),
         }

@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.5.0
+- Music shows: the room's lights follow whatever Music Assistant plays, phone closed. Glowform joins Music Assistant as a "Glowform lights" player; group it with a speaker. Each light gets its frame early by its own delay, so every light lands on the beat with the music. The lights go back to what they were doing when the music stops. Save one from the app's Music mode.
+
 ## 0.4.4
 - Glowform now lives at github.com/glowform/glowform-homeassistant. If you installed it from the old address, remove that repository in HACS and add this one.
 - Shows the Glowform icon in Home Assistant (2026.3 and later).
